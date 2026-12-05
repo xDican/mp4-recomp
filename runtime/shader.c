@@ -337,27 +337,16 @@ static int tex_slot2(Ctx* c, u32 cbuf_off_words, int type, int array, int shadow
 /* TEX.B / TXQ.B: handle comes in a register. Find the LDC / MOV from cbuf that produced it and treat it
    as a regular bound texture from that bank. */
 static const Op* decode(u64 w);
-static int is_tgt(Ctx* c, u32 i);   /* defined below: is instruction i a branch/BRX target */
 
 /* backtrack rb before idx. handles show up as a plain LDC, a MOV from cbuf, reg copies, or OR/ADD of two
    LDCs (separate tex + sampler, Unity does this). returns up to 2 (bank, byte offset) reads */
 static int track_src(Ctx* c, u32 idx, u32 rb, u32* bank, u32* off, int* n, int depth){
   if(rb==255 || depth>6) return 0;
-  /* crossed: 1 once the backward scan has passed a branch target. This function assumes the nearest
-     preceding write to rb in *program order* is the one that's live at idx, which only holds on a
-     straight-line path; a branch target in between means some other path can jump in there and reach
-     idx with whatever rb held on *that* path, not what the candidate write below set it to. Found that
-     way: TIC words that decode as ordinary shader float constants (matrix elements, 1.0f) rather than
-     anything resembling a real texture descriptor - i.e. track_src had quietly picked the wrong producer
-     instead of giving up, and sh_tex_handle() went on to read memory as a TIC that never was one. */
-  int crossed=0;
-  for(u32 k=1;k<=1024 && k<idx;k++){ u32 j=idx-k; if(!IDX_OK(j)) continue; u64 w=c->w[j]; const Op* o=decode(w);
-    if(!o){ crossed|=is_tgt(c,j); continue; }
-    if(B(w,0,8)!=rb){ crossed|=is_tgt(c,j); continue; }
+  for(u32 k=1;k<=1024 && k<idx;k++){ u32 j=idx-k; if(!IDX_OK(j)) continue; u64 w=c->w[j]; const Op* o=decode(w); if(!o) continue;
+    if(B(w,0,8)!=rb) continue;
     const char* nm=o->name;
     if(strstr(nm,"SETP") || !strncmp(nm,"ST",2) || !strncmp(nm,"BR",2) || !strcmp(nm,"EXIT") || !strcmp(nm,"SSY") || !strcmp(nm,"SYNC") || !strcmp(nm,"PBK") || !strcmp(nm,"PCNT") || !strcmp(nm,"CONT")
-       || !strcmp(nm,"KIL") || !strcmp(nm,"NOP") || !strcmp(nm,"DEPBAR") || !strcmp(nm,"BAR") || !strcmp(nm,"AST") || !strcmp(nm,"RED") || !strcmp(nm,"MEMBAR") || !strcmp(nm,"CAL") || !strcmp(nm,"RET")){ crossed|=is_tgt(c,j); continue; }
-    if(crossed) return 0;
+       || !strcmp(nm,"KIL") || !strcmp(nm,"NOP") || !strcmp(nm,"DEPBAR") || !strcmp(nm,"BAR") || !strcmp(nm,"AST") || !strcmp(nm,"RED") || !strcmp(nm,"MEMBAR") || !strcmp(nm,"CAL") || !strcmp(nm,"RET")) continue;
     if(o->id==O_LDC){ u32 sz=B(w,48,3); if(sz!=4 && sz!=5) return 0; if(*n>=2) return 0;
       /* indexed handle (array of textures): just use element 0 */
       bank[*n]=B(w,36,5); off[*n]=(u32)((i32)(B(w,20,16)<<16)>>16); if(off[*n]&3) return 0; (*n)++; return 1; }
