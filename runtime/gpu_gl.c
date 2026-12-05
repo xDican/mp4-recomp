@@ -59,7 +59,7 @@ extern int backend_gl_create(void); extern void* backend_gl_proc(const char*); e
 u64 g_draws;
 static __thread int t_gpu_thread;   /* GL context owner */
 static void cs_complete(int wait); static void cs_kick_async(void); static int cs_inflight(void); static void cs_submit_done(u32 id, u32 n);
-int g_diag_draws; static u64 g_gpu_busy; static u64 st_tex_ok, st_tex_null, st_tex_mismatch, st_tex_rt;
+int g_diag_draws; static u64 g_gpu_busy; static u64 st_tex_ok, st_tex_null, st_tex_mismatch, st_tex_rt, st_tex_badfmt;
 
 u64 gpu_busy_ns(void){ return __atomic_load_n(&g_gpu_busy,__ATOMIC_RELAXED); }
 extern u32 g_submit_epoch;
@@ -176,7 +176,9 @@ static GlFmt tic_format(u32 w0, int srgb){
     case 0x30: r= FD(GL_DEPTH32F_STENCIL8,GL_DEPTH_STENCIL,GL_FLOAT_32_UNSIGNED_INT_24_8_REV,8); break;   /* ZF32_X24S8 */
     case 0x3A: r= FD(GL_DEPTH_COMPONENT16,GL_DEPTH_COMPONENT,GL_UNSIGNED_SHORT,2); break;
     case 0x19: r= FD(GL_DEPTH32F_STENCIL8,GL_DEPTH_STENCIL,GL_FLOAT_32_UNSIGNED_INT_24_8_REV,8); break;
-    default: r= F(GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,4); r.bpp=0; { static u32 said[4]; int k; for(k=0;k<4&&said[k]!=f+1;k++); if(k==4){ for(k=0;k<4&&said[k];k++); if(k<4){ said[k]=f+1; WARN("gpu: unsupported texture format %x (ignored)\n",f); } } } break;
+    /* unrecognized: bpp=0 tells tex_from_tic_() to bail out instead of uploading garbage; it logs the
+       full TIC (format, address, dims) there, where that context is available */
+    default: r= F(GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,4); r.bpp=0; break;
   }
   if(r.astc && srgb) r.ifmt=GL_SRGB8_ALPHA8;
   if(g_gles){
@@ -1009,6 +1011,25 @@ static Tex* tex_from_tic_(u32* tic){
   if(type==0 || type==4) h=1;
   if(type==3){ d=6; } else if(type==8){ d=d*6; }
   GlFmt f=tic_format(tic[0],srgb);
+  /* unrecognized format: log it in full (format, every TIC word, address, dims) the first time, then
+     every 1024th time with a fresh address, so a format that's really unsupported (always the same bit
+     pattern) can be told apart from a TIC that's being misread (format byte varies / address is garbage
+     too). SWR_NO_BADFMT_LOG=1 turns this off; the count always feeds into the "textures" stats line. */
+  if(!f.bpp){
+    st_tex_badfmt++;
+    static int off=-1; if(off<0) off=getenv("SWR_NO_BADFMT_LOG")!=NULL;
+    if(!off){
+      static struct { u32 f; u64 gva; u64 n; } seen[32]; static int nseen;
+      u32 fv=tic[0]&0x7F; int k=0; for(;k<nseen;k++) if(seen[k].f==fv) break;
+      if(k==nseen && nseen<32){ seen[nseen].f=fv; seen[nseen].gva=gva; seen[nseen].n=1; nseen++;
+        LOG("gpu: unsupported TIC format %x (type=%u %ux%ux%u levels=%u srgb=%d) at gva=%llx TIC=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+          fv,type,w,h,d,levels,srgb,(unsigned long long)gva,tic[0],tic[1],tic[2],tic[3],tic[4],tic[5],tic[6],tic[7]);
+      } else if(k<nseen){ seen[k].n++;
+        if((seen[k].n&1023)==0) LOG("gpu: unsupported TIC format %x again (%llu times so far; first at gva=%llx, now at gva=%llx)\n",
+          fv,(unsigned long long)seen[k].n,(unsigned long long)seen[k].gva,(unsigned long long)gva);
+      }
+    }
+  }
   /* garbage TIC (bad format, null address, silly size): return null instead of trying to upload
      hundreds of MB of junk */
   if(!f.bpp || !gva || w>16384 || h>16384 || d>2048 || levels>15){ return NULL; }
@@ -4293,10 +4314,10 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     { static u64 next_st; u64 now=plat_ns(); if(!next_st) next_st=now+5000000000ull;
       if(now>=next_st){ static int nst; nst++; next_st=now+5000000000ull;
         extern volatile u64 g_gpu_submits; extern int g_frames; extern volatile u64 g_dma_copies; extern volatile u64 g_compute_launches;
-        LOG("gpu: frames=%d submits=%llu draws=%llu (drawn %llu, no shader %llu, failed shader %llu, no program %llu, no target %llu) clears=%llu shaders=%llu present: rt=%llu cpu=%llu | textures ok=%llu rt=%llu null=%llu type-mismatch=%llu, dma copies=%llu, compute=%llu, waiting for shader=%llu\n",
+        LOG("gpu: frames=%d submits=%llu draws=%llu (drawn %llu, no shader %llu, failed shader %llu, no program %llu, no target %llu) clears=%llu shaders=%llu present: rt=%llu cpu=%llu | textures ok=%llu rt=%llu null=%llu (of which bad-format=%llu) type-mismatch=%llu, dma copies=%llu, compute=%llu, waiting for shader=%llu\n",
           g_frames,(unsigned long long)g_gpu_submits,(unsigned long long)g_draws,(unsigned long long)st_drawn,(unsigned long long)st_noshader,(unsigned long long)st_shfail,(unsigned long long)st_noprog,(unsigned long long)st_nort,
           (unsigned long long)st_clears,(unsigned long long)st_shaders,(unsigned long long)st_pres_rt,(unsigned long long)st_pres_cpu,
-          (unsigned long long)st_tex_ok,(unsigned long long)st_tex_rt,(unsigned long long)st_tex_null,(unsigned long long)st_tex_mismatch,(unsigned long long)g_dma_copies,(unsigned long long)g_compute_launches,(unsigned long long)st_compiling);
+          (unsigned long long)st_tex_ok,(unsigned long long)st_tex_rt,(unsigned long long)st_tex_null,(unsigned long long)st_tex_badfmt,(unsigned long long)st_tex_mismatch,(unsigned long long)g_dma_copies,(unsigned long long)g_compute_launches,(unsigned long long)st_compiling);
         static u64 last_frames_pf;
         { static u64 last_t, last_cpu, last_frames; u64 cpu_now=plat_thread_cpu_ns(),dt=now-last_t; if(last_t && dt){
             LOG("performance: %.1f FPS, GPU thread CPU busy %d%% (host rendering-thread CPU time; not hardware GPU utilization)\n",
