@@ -337,34 +337,50 @@ static int tex_slot2(Ctx* c, u32 cbuf_off_words, int type, int array, int shadow
 /* TEX.B / TXQ.B: handle comes in a register. Find the LDC / MOV from cbuf that produced it and treat it
    as a regular bound texture from that bank. */
 static const Op* decode(u64 w);
+static int is_tgt(Ctx* c, u32 i);   /* defined below: is instruction i a branch/BRX target */
 
 /* backtrack rb before idx. handles show up as a plain LDC, a MOV from cbuf, reg copies, or OR/ADD of two
    LDCs (separate tex + sampler, Unity does this). returns up to 2 (bank, byte offset) reads */
-static int track_src(Ctx* c, u32 idx, u32 rb, u32* bank, u32* off, int* n, int depth){
+/* strict: give up (return 0) rather than trust a write to rb that a branch target could step around - the
+   backward scan below otherwise assumes program order matches execution order, which only holds on a
+   straight-line path: a target in between means another path can jump in there and reach idx with
+   whatever rb held on *that* path instead. Seen in the field as TIC words that decode as ordinary shader
+   float constants (matrix elements, 1.0f exactly) rather than anything resembling a real texture
+   descriptor - track_src had quietly picked the wrong producer instead of giving up.
+   Only passed for TEX.B/TXQ.B (a wrong guess there loses one texture): SUST.B/SULD.B keeps the old,
+   more trusting behaviour, because one of its handles turned out to come from a shader where both
+   sides of a branch were fine (same source) and giving up there blanked a whole lighting/compute pass -
+   a worse outcome than the rare wrong texture this guards against. A real fix would check that every
+   path into the target actually agrees, not just refuse whenever one exists; this is the safe subset of
+   that until it's written. */
+static int track_src(Ctx* c, u32 idx, u32 rb, u32* bank, u32* off, int* n, int depth, int strict){
   if(rb==255 || depth>6) return 0;
-  for(u32 k=1;k<=1024 && k<idx;k++){ u32 j=idx-k; if(!IDX_OK(j)) continue; u64 w=c->w[j]; const Op* o=decode(w); if(!o) continue;
-    if(B(w,0,8)!=rb) continue;
+  int crossed=0;
+  for(u32 k=1;k<=1024 && k<idx;k++){ u32 j=idx-k; if(!IDX_OK(j)) continue; u64 w=c->w[j]; const Op* o=decode(w);
+    if(!o){ if(strict) crossed|=is_tgt(c,j); continue; }
+    if(B(w,0,8)!=rb){ if(strict) crossed|=is_tgt(c,j); continue; }
     const char* nm=o->name;
     if(strstr(nm,"SETP") || !strncmp(nm,"ST",2) || !strncmp(nm,"BR",2) || !strcmp(nm,"EXIT") || !strcmp(nm,"SSY") || !strcmp(nm,"SYNC") || !strcmp(nm,"PBK") || !strcmp(nm,"PCNT") || !strcmp(nm,"CONT")
-       || !strcmp(nm,"KIL") || !strcmp(nm,"NOP") || !strcmp(nm,"DEPBAR") || !strcmp(nm,"BAR") || !strcmp(nm,"AST") || !strcmp(nm,"RED") || !strcmp(nm,"MEMBAR") || !strcmp(nm,"CAL") || !strcmp(nm,"RET")) continue;
+       || !strcmp(nm,"KIL") || !strcmp(nm,"NOP") || !strcmp(nm,"DEPBAR") || !strcmp(nm,"BAR") || !strcmp(nm,"AST") || !strcmp(nm,"RED") || !strcmp(nm,"MEMBAR") || !strcmp(nm,"CAL") || !strcmp(nm,"RET")){ if(strict) crossed|=is_tgt(c,j); continue; }
+    if(strict && crossed) return 0;
     if(o->id==O_LDC){ u32 sz=B(w,48,3); if(sz!=4 && sz!=5) return 0; if(*n>=2) return 0;
       /* indexed handle (array of textures): just use element 0 */
       bank[*n]=B(w,36,5); off[*n]=(u32)((i32)(B(w,20,16)<<16)>>16); if(off[*n]&3) return 0; (*n)++; return 1; }
     if(o->id==O_MOV_C){ if(*n>=2) return 0; bank[*n]=cb_idx(w); off[*n]=cb_off(w); (*n)++; return 1; }
-    if(o->id==O_MOV_R) return track_src(c,j,B(w,20,8),bank,off,n,depth+1);
+    if(o->id==O_MOV_R) return track_src(c,j,B(w,20,8),bank,off,n,depth+1,strict);
     if(o->id==O_LOP_R || o->id==O_LOP3_R || o->id==O_IADD_R){
       u32 ra=B(w,8,8), rbb=B(w,20,8);
-      if(ra==255) return track_src(c,j,rbb,bank,off,n,depth+1);
-      if(rbb==255) return track_src(c,j,ra,bank,off,n,depth+1);
-      return track_src(c,j,ra,bank,off,n,depth+1) && track_src(c,j,rbb,bank,off,n,depth+1); }
+      if(ra==255) return track_src(c,j,rbb,bank,off,n,depth+1,strict);
+      if(rbb==255) return track_src(c,j,ra,bank,off,n,depth+1,strict);
+      return track_src(c,j,ra,bank,off,n,depth+1,strict) && track_src(c,j,rbb,bank,off,n,depth+1,strict); }
     if(o->id==O_LOP32I || o->id==O_LOP_I || o->id==O_IADD32I || o->id==O_IADD_I || o->id==O_LOP_C || o->id==O_IADD_C)
-      return track_src(c,j,B(w,8,8),bank,off,n,depth+1);
+      return track_src(c,j,B(w,8,8),bank,off,n,depth+1,strict);
     return 0; }
   return 0; }
 
-static int track_handle(Ctx* c, u32 idx, u32 rb, u32* bank, u32* off){
+static int track_handle(Ctx* c, u32 idx, u32 rb, u32* bank, u32* off, int strict){
   u32 bk[2]={0,0}, of[2]={0,0}; int n=0; g_bl2=0;
-  if(!track_src(c,idx,rb,bk,of,&n,0) || !n) return 0;
+  if(!track_src(c,idx,rb,bk,of,&n,0,strict) || !n) return 0;
   *bank=bk[0]; *off=of[0];
   if(n==2){ g_bl2=1; g_bl2_bank=bk[1]; g_bl2_off=of[1]/4; }
   return 1; }
@@ -934,7 +950,7 @@ static void inst(Ctx* c, u32 idx, u64 w, const Op* op){
     if((c->stage!=ST_CS && c->stage!=ST_VS && c->stage!=ST_FS) || ty==1 || ty>5){ unsupported(c, id==O_SUST? "SUST" : "SULD", w); if(id==O_SULD && rdd!=255){ setr(c,rdd,"0u"); } break; }
     u32 off=0, bank=0; int bl=0;
     if(bound) off=B(w,36,13);
-    else { u32 bo; if(!track_handle(c,idx,B(w,39,8),&bank,&bo)){ unsupported(c, id==O_SUST? "SUST.B (untracked handle)" : "SULD.B (untracked handle)", w); if(id==O_SULD) setr(c,rdd,"0u"); break; } off=bo/4; bl=1; }
+    else { u32 bo; if(!track_handle(c,idx,B(w,39,8),&bank,&bo,0)){ unsupported(c, id==O_SUST? "SUST.B (untracked handle)" : "SULD.B (untracked handle)", w); if(id==O_SULD) setr(c,rdd,"0u"); break; } off=bo/4; bl=1; }
     const char* crd;
     switch(ty){ case 0: crd=T("int(%s)",R(c,ra)); break; case 2: crd=T("ivec2(int(%s), int(%s))",R(c,ra),R(c,ra+1)); break;
       case 3: crd=T("ivec2(int(%s), int(%s))",R(c,ra),R(c,ra+1)); break; default: crd=T("ivec3(int(%s), int(%s), int(%s))",R(c,ra),R(c,ra+1),R(c,ra+2)); }
@@ -1004,7 +1020,7 @@ static void inst(Ctx* c, u32 idx, u64 w, const Op* op){
   case O_TEX: case O_TEX_B: case O_TLD4: case O_TLD: case O_TMML: case O_TXD: {
     int eid= id==O_TEX_B? O_TEX : id, bl= id==O_TEX_B; u32 blbank=0, bloff=0;
     u32 ty=B(w,28,3), mask=B(w,31,4), off=B(w,36,13); u32 cr=a, mr=B(w,20,8);
-    if(bl){ if(!track_handle(c,idx,mr,&blbank,&bloff)){ unsupported(c,"TEX.B (untracked handle)",w); break; } off=bloff/4; mr++; }
+    if(bl){ if(!track_handle(c,idx,mr,&blbank,&bloff,1)){ unsupported(c,"TEX.B (untracked handle)",w); break; } off=bloff/4; mr++; }
     int type=(int)(ty>>1), array=ty&1; if(type>3) type=3;
     int dc=0, aoffi=0; u32 blod=0;
     if(eid==O_TEX){ dc=B(w,50,1); aoffi=B(w,54,1); blod=B(w,55,3); }
@@ -1051,7 +1067,7 @@ static void inst(Ctx* c, u32 idx, u64 w, const Op* op){
     break; }
   case O_TXQ: case O_TXQ_B: {
     u32 q=B(w,22,6), mask=B(w,31,4), off=B(w,36,13); int bl= id==O_TXQ_B; u32 blbank=0, bloff=0;
-    if(bl){ if(!track_handle(c,idx,a,&blbank,&bloff)){ unsupported(c,"TXQ.B (untracked handle)",w); break; } off=bloff/4; a++; }
+    if(bl){ if(!track_handle(c,idx,a,&blbank,&bloff,1)){ unsupported(c,"TXQ.B (untracked handle)",w); break; } off=bloff/4; a++; }
     int s=tex_slot2(c,off,1,0,0,1,bl,blbank);
     if(q==1){ emitl(c,"{ ivec2 sz_ = textureSize(tex%d, int(%s)); uvec4 t_ = uvec4(uint(sz_.x), uint(sz_.y), 1u, %s);",s,R(c,a),g_glsl_es? "1u" : T("uint(textureQueryLevels(tex%d))",s)); c->indent++;
       u32 r=d; for(int k=0;k<4;k++) if(mask&(1u<<k)){ setr(c,r,T("t_.%c","xyzw"[k])); r++; } c->indent--; emitl(c,"}"); }
