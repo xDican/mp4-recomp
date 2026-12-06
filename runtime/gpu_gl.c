@@ -59,7 +59,7 @@ extern int backend_gl_create(void); extern void* backend_gl_proc(const char*); e
 u64 g_draws;
 static __thread int t_gpu_thread;   /* GL context owner */
 static void cs_complete(int wait); static void cs_kick_async(void); static int cs_inflight(void); static void cs_submit_done(u32 id, u32 n);
-int g_diag_draws; static u64 g_gpu_busy; static u64 st_tex_ok, st_tex_null, st_tex_mismatch, st_tex_rt, st_tex_badfmt;
+int g_diag_draws; static u64 g_gpu_busy; static u64 st_tex_ok, st_tex_null, st_tex_mismatch, st_tex_rt, st_tex_badfmt, st_tex_null_transparent;
 
 u64 gpu_busy_ns(void){ return __atomic_load_n(&g_gpu_busy,__ATOMIC_RELAXED); }
 extern u32 g_submit_epoch;
@@ -2736,7 +2736,26 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
     else if(!t && st->bindless && !st->shadow && want==GL_TEXTURE_2D && !((s->si.tex_int_mask>>i)&1) && !(tic[0]|tic[1]|tic[2]|tic[3]|tic[4]|tic[5]|tic[6]|tic[7])){
       GLuint z=white_tex(); if(mb) tids[i]=z; else glBindTexture(want,z); st_tex_null++;
       static int said; if(said<4){ said++; LOG("gpu: shader %016llx slot %d: bindless handle resolves to an empty TIC (per-light index not known here): reads white\n",(unsigned long long)s->hash,i); } }
-    else if(!t && null_tex(want)){ GLuint z=null_tex(want); if(mb) tids[i]=z; else glBindTexture(want,z); st_tex_null++; }
+    else if(!t && null_tex(want)){ GLuint z=null_tex(want); if(mb) tids[i]=z; else glBindTexture(want,z); st_tex_null++;
+      /* same "slot never bound" TIC as the white_tex() branch above can land here instead, just
+         missing one of its extra conditions (bindless/shadow/2D/not-int) - reads transparent
+         (0,0,0,0) rather than opaque white. A dissolve/mask shader that treats 0 as "fully
+         dissolved" discards the whole model at once instead of fading it - worth knowing how
+         often this is the *empty slot* case (nothing the game did wrong) vs a TIC that once
+         pointed at something real and just couldn't be resolved. */
+      st_tex_null_transparent++;
+      static int dbg=-1; if(dbg<0) dbg=getenv("SWR_NO_TRANSPARENT_LOG")!=NULL;
+      if(!dbg){
+        int all_zero=!(tic[0]|tic[1]|tic[2]|tic[3]|tic[4]|tic[5]|tic[6]|tic[7]);
+        static u64 seen[32]; static int nseen;
+        u64 key=s->hash*31+(u64)i*2+(u64)(all_zero!=0);
+        int k=0; for(;k<nseen;k++) if(seen[k]==key) break;
+        if(k==nseen && nseen<32){ seen[nseen++]=key;
+          LOG("gpu: shader %016llx slot %d: %s TIC reads transparent, not white (bindless=%d shadow=%d want=%x int=%d)\n",
+            (unsigned long long)s->hash,i,all_zero? "empty" : "non-empty",st->bindless,st->shadow,want,(int)((s->si.tex_int_mask>>i)&1));
+        }
+      }
+    }
     else { if(!mb) glBindTexture(want,0); if(!t) st_tex_null++; else { st_tex_mismatch++;
         static int said; if(said<6){ said++; LOG("gpu: texture %ux%ux%u TIC type %u does not match the shader sampler (wants %x, has %x)\n",t->w,t->h,t->d,(tic[4]>>23)&0xF,want,t->target); } } }
     /* sRGB storage read through a non-sRGB TIC returns raw values on hw */
@@ -4314,10 +4333,10 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     { static u64 next_st; u64 now=plat_ns(); if(!next_st) next_st=now+5000000000ull;
       if(now>=next_st){ static int nst; nst++; next_st=now+5000000000ull;
         extern volatile u64 g_gpu_submits; extern int g_frames; extern volatile u64 g_dma_copies; extern volatile u64 g_compute_launches;
-        LOG("gpu: frames=%d submits=%llu draws=%llu (drawn %llu, no shader %llu, failed shader %llu, no program %llu, no target %llu) clears=%llu shaders=%llu present: rt=%llu cpu=%llu | textures ok=%llu rt=%llu null=%llu (of which bad-format=%llu) type-mismatch=%llu, dma copies=%llu, compute=%llu, waiting for shader=%llu\n",
+        LOG("gpu: frames=%d submits=%llu draws=%llu (drawn %llu, no shader %llu, failed shader %llu, no program %llu, no target %llu) clears=%llu shaders=%llu present: rt=%llu cpu=%llu | textures ok=%llu rt=%llu null=%llu (of which bad-format=%llu, transparent=%llu) type-mismatch=%llu, dma copies=%llu, compute=%llu, waiting for shader=%llu\n",
           g_frames,(unsigned long long)g_gpu_submits,(unsigned long long)g_draws,(unsigned long long)st_drawn,(unsigned long long)st_noshader,(unsigned long long)st_shfail,(unsigned long long)st_noprog,(unsigned long long)st_nort,
           (unsigned long long)st_clears,(unsigned long long)st_shaders,(unsigned long long)st_pres_rt,(unsigned long long)st_pres_cpu,
-          (unsigned long long)st_tex_ok,(unsigned long long)st_tex_rt,(unsigned long long)st_tex_null,(unsigned long long)st_tex_badfmt,(unsigned long long)st_tex_mismatch,(unsigned long long)g_dma_copies,(unsigned long long)g_compute_launches,(unsigned long long)st_compiling);
+          (unsigned long long)st_tex_ok,(unsigned long long)st_tex_rt,(unsigned long long)st_tex_null,(unsigned long long)st_tex_badfmt,(unsigned long long)st_tex_null_transparent,(unsigned long long)st_tex_mismatch,(unsigned long long)g_dma_copies,(unsigned long long)g_compute_launches,(unsigned long long)st_compiling);
         static u64 last_frames_pf;
         { static u64 last_t, last_cpu, last_frames; u64 cpu_now=plat_thread_cpu_ns(),dt=now-last_t; if(last_t && dt){
             LOG("performance: %.1f FPS, GPU thread CPU busy %d%% (host rendering-thread CPU time; not hardware GPU utilization)\n",
