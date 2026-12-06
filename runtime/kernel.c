@@ -9,6 +9,20 @@ PMutex g_klock;
 u64 g_title_id = 0x0100000000001000ull;
 u64 g_sysres_size;
 int g_exiting;
+/* SWR_TRACE_CALLDYN=<decimal address>: see CALLDYN() in cpu.h. Finds a caller with no static
+   call site to grep for - every indirect call in the generated code goes through this, so the
+   caller's return address (x[30]) is the only thing that identifies it. Logs the first 16 hits. */
+u64 g_calldyn_trace_addr; int g_calldyn_trace_init;
+void swr_calldyn_trace_setup(void){
+  g_calldyn_trace_init=1;   /* first, so a concurrent caller sees it set even mid-getenv */
+  const char* e=getenv("SWR_TRACE_CALLDYN"); g_calldyn_trace_addr= e? (u64)strtoull(e,NULL,10) : 0;
+  if(g_calldyn_trace_addr) LOG("trace: watching CALLDYN %llu for its caller\n",(unsigned long long)g_calldyn_trace_addr);
+}
+void swr_calldyn_trace_hit(CPU* c, u64 target){
+  static int n;
+  if(n<16){ n++; LOG("trace: CALLDYN %llu called from return address %llu (x0=%llu x1=%llu x19=%llu x20=%llu)\n",
+    (unsigned long long)target,(unsigned long long)c->x[30],(unsigned long long)c->x[0],(unsigned long long)c->x[1],(unsigned long long)c->x[19],(unsigned long long)c->x[20]); }
+}
 volatile u64 g_guest_poll_ns,g_guest_poll_calls;
 static u64 g_next_tid = 0x50;
 

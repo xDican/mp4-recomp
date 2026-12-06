@@ -104,7 +104,16 @@ SWR_INLINE GuestFn swr_lookup(CPU* c, u64 pc){
   if (LIKELY(o < c->code_hi - c->code_lo && !(pc&3))) { GuestFn f = c->disp[o>>2]; if (LIKELY(f!=0)) return f; }
   return swr_interp_entry;
 }
-#define CALLDYN(t) do{ u64 t__=(t); swr_lookup(c,t__)(c,t__); }while(0)
+/* SWR_TRACE_CALLDYN=<decimal address>: log the caller (c->x[30], the return address) the first
+   few times any CALLDYN targets that address - for finding who calls a function with no static
+   call site to grep for (every call here is indirect). Two cheap compares, cold when unset;
+   g_calldyn_trace_init reads the env var exactly once (a harmless race across guest threads just
+   means it might run that read more than once, never a problem for a getenv). */
+extern u64 g_calldyn_trace_addr; extern int g_calldyn_trace_init;
+extern void swr_calldyn_trace_setup(void);
+extern void swr_calldyn_trace_hit(CPU* c, u64 target);
+#define CALLDYN(t) do{ u64 t__=(t); if(UNLIKELY(!g_calldyn_trace_init)) swr_calldyn_trace_setup(); \
+  if(UNLIKELY(g_calldyn_trace_addr && t__==g_calldyn_trace_addr)) swr_calldyn_trace_hit(c,t__); swr_lookup(c,t__)(c,t__); }while(0)
 
 /* ---- conditions ---- */
 SWR_INLINE int cond_ok(const CPU* c, u32 cond){
